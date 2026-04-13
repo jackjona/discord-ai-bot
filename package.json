@@ -1,0 +1,16 @@
+{
+  "name": "discord-ai-bot",
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy --minify",
+    "cf-typegen": "wrangler types --env-interface CloudflareBindings"
+  },
+  "dependencies": {
+    "discord-interactions": "^4.4.0",
+    "hono": "^4.12.12"
+  },
+  "devDependencies": {
+    "wrangler": "^4.4.0"
+  }
+}
