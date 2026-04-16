@@ -60,6 +60,7 @@ interface GeminiResponse {
       parts?: { text?: string }[];
     };
   }[];
+  error?: { message: string };
 }
 
 // Get the secrets and api keys from the (local) .dev.vars file
@@ -67,6 +68,8 @@ type Bindings = {
   DISCORD_PUBLIC_KEY: string;
   GEMINI_API_KEY: string;
 };
+const DISCORD_MESSAGE_LIMIT = 2000; // Discord message character limit
+const MAX_ATTACHMENT_SIZE = 25 * 1024 * 1024; // 25 MB
 
 const app = new Hono<{ Bindings: Bindings }>();
 
@@ -90,24 +93,33 @@ app.post("/interactions", async (c) => {
     return c.json({ type: InteractionResponseType.PONG });
   }
 
- // /model (stateless) override
+  // /model (stateless) override
   if (
     interaction.type === InteractionType.APPLICATION_COMMAND &&
     interaction.data?.name === "model"
   ) {
-    const model = interaction.data.options.find((o) => o.name === "name")
+    const modelName = interaction.data.options.find((o) => o.name === "name")
       ?.value as string;
     const message =
       (interaction.data.options.find((o) => o.name === "message")
         ?.value as string) ?? "";
 
-    const reply = await callGemini(model, c.env.GEMINI_API_KEY, [
-      { text: message },
-    ]);
+    // Defer immediately, the Gemini response can take time
+    c.executionCtx.waitUntil(
+      (async () => {
+        try {
+          const reply = await callGemini(modelName, c.env.GEMINI_API_KEY, [
+            { text: message },
+          ]);
+          await sendFollowup(interaction, truncate(reply));
+        } catch (err) {
+          await sendFollowup(interaction, `Error: ${String(err)}`);
+        }
+      })(),
+    );
 
     return c.json({
-      type: InteractionResponseType.CHANNEL_MESSAGE_WITH_SOURCE,
-      data: { content: reply },
+      type: InteractionResponseType.DEFERRED_CHANNEL_MESSAGE_WITH_SOURCE,
     });
   }
 
@@ -116,37 +128,62 @@ app.post("/interactions", async (c) => {
     interaction.type === InteractionType.APPLICATION_COMMAND &&
     interaction.data?.name === "chat"
   ) {
-    const userMessage = interaction.data.options[0].value as string;
+    const userMessage = interaction.data.options.find(
+      (o) => o.name === "message",
+    )?.value as string;
 
     const attachments = interaction.data.resolved?.attachments ?? {};
     const hasAttachment = Object.keys(attachments).length > 0;
 
-    const model = hasAttachment
-      ? "gemini-2.5-pro" // vision-capable
+    const modelName = hasAttachment
+      ? "gemini-2.5-pro" // multimodal model
       : "gemini-3-flash-preview"; // fast text model
 
-    const parts: GeminiPart[] = [{ text: userMessage }];
+    // Defer immediately
+    c.executionCtx.waitUntil(
+      (async () => {
+        try {
+          const parts: GeminiPart[] = [{ text: userMessage }];
 
-    // Convert attachments to inlineData
-    for (const id in attachments) {
-      const file = attachments[id];
-      const fileRes = await fetch(file.url);
-      const bytes = await fileRes.arrayBuffer();
-      const base64 = btoa(String.fromCharCode(...new Uint8Array(bytes)));
+          for (const id in attachments) {
+            const file = attachments[id];
+            // Reject large files before downloading
+            if (file.size > MAX_ATTACHMENT_SIZE) {
+              await sendFollowup(
+                interaction,
+                `The file **${file.filename}** is too large (${(
+                  file.size /
+                  1024 /
+                  1024
+                ).toFixed(2)} MB).\n\n` +
+                  `Please upload a smaller version (max **25 MB**).`,
+              );
+              return;
+            }
 
-      parts.push({
-        inlineData: {
-          data: base64,
-          mimeType: file.content_type,
-        },
-      });
-    }
+            const fileRes = await fetch(file.url);
+            const bytes = await fileRes.arrayBuffer();
+            const base64 = arrayBufferToBase64(bytes);
 
-    const reply = await callGemini(model, c.env.GEMINI_API_KEY, parts);
+            parts.push({
+              inlineData: { data: base64, mimeType: file.content_type },
+            });
+          }
+
+          const reply = await callGemini(
+            modelName,
+            c.env.GEMINI_API_KEY,
+            parts,
+          );
+          await sendFollowup(interaction, truncate(reply));
+        } catch (err) {
+          await sendFollowup(interaction, `Error: ${String(err)}`);
+        }
+      })(),
+    );
 
     return c.json({
-      type: InteractionResponseType.CHANNEL_MESSAGE_WITH_SOURCE,
-      data: { content: reply },
+      type: InteractionResponseType.DEFERRED_CHANNEL_MESSAGE_WITH_SOURCE,
     });
   }
 
@@ -167,8 +204,47 @@ async function callGemini(
     body: JSON.stringify({ contents: [{ parts }] }),
   });
 
+  if (!res.ok) {
+    const text = await res.text();
+    throw new Error(`Gemini API error ${res.status}: ${text}`);
+  }
   const data = (await res.json()) as GeminiResponse;
-  return data.candidates?.[0]?.content?.parts?.[0]?.text || "No response";
+  if (data.error) {
+    throw new Error(`Gemini error: ${data.error.message}`);
+  }
+
+  return data.candidates?.[0]?.content?.parts?.[0]?.text ?? "No response";
+}
+
+// Send message after the deferred response
+async function sendFollowup(
+  interaction: DiscordInteraction,
+  content: string,
+): Promise<void> {
+  const url = `https://discord.com/api/v10/webhooks/${interaction.application_id}/${interaction.token}`;
+  await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ content }),
+  });
+}
+
+// base64 encoding
+function arrayBufferToBase64(buffer: ArrayBuffer): string {
+  const bytes = new Uint8Array(buffer);
+  let binary = "";
+  const chunkSize = 8192;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
+}
+
+// Truncate large message
+function truncate(text: string): string {
+  if (text.length <= DISCORD_MESSAGE_LIMIT) return text;
+  const suffix = "… *(truncated)*";
+  return text.slice(0, DISCORD_MESSAGE_LIMIT - suffix.length) + suffix;
 }
 
 export default app;
