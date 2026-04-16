@@ -5,6 +5,63 @@ import {
   verifyKey,
 } from "discord-interactions";
 
+// Discord Types
+interface DiscordAttachment {
+  id: string;
+  filename: string;
+  size: number;
+  url: string;
+  proxy_url: string;
+  content_type: string;
+}
+
+interface CommandOption {
+  name: string;
+  type: number;
+  value?: string;
+  options?: CommandOption[];
+}
+
+interface ApplicationCommandData {
+  id: string;
+  name: string;
+  type: number;
+  options: CommandOption[];
+  resolved?: {
+    attachments?: Record<string, DiscordAttachment>;
+  };
+}
+
+interface DiscordInteraction {
+  id: string;
+  application_id: string;
+  type: InteractionType;
+  token: string;
+  data?: ApplicationCommandData;
+}
+
+// Gemini Types
+interface GeminiTextPart {
+  text: string;
+}
+
+interface GeminiInlineDataPart {
+  inlineData: {
+    data: string;
+    mimeType: string;
+  };
+}
+
+type GeminiPart = GeminiTextPart | GeminiInlineDataPart;
+
+interface GeminiResponse {
+  candidates?: {
+    content?: {
+      parts?: { text?: string }[];
+    };
+  }[];
+}
+
 // Get the secrets and api keys from the (local) .dev.vars file
 type Bindings = {
   DISCORD_PUBLIC_KEY: string;
@@ -26,23 +83,23 @@ app.post("/interactions", async (c) => {
   );
   if (!valid) return c.text("Invalid signature", 401);
 
-  const interaction = JSON.parse(rawBody);
+  const interaction = JSON.parse(rawBody) as DiscordInteraction;
 
   // Discord PING
   if (interaction.type === InteractionType.PING) {
     return c.json({ type: InteractionResponseType.PONG });
   }
 
-  // /model (stateless) override
+ // /model (stateless) override
   if (
     interaction.type === InteractionType.APPLICATION_COMMAND &&
-    interaction.data.name === "model"
+    interaction.data?.name === "model"
   ) {
-    const model = interaction.data.options.find(
-      (o) => o.name === "name",
-    )?.value;
+    const model = interaction.data.options.find((o) => o.name === "name")
+      ?.value as string;
     const message =
-      interaction.data.options.find((o) => o.name === "message")?.value ?? "";
+      (interaction.data.options.find((o) => o.name === "message")
+        ?.value as string) ?? "";
 
     const reply = await callGemini(model, c.env.GEMINI_API_KEY, [
       { text: message },
@@ -54,22 +111,21 @@ app.post("/interactions", async (c) => {
     });
   }
 
-  // /chat (auto model switching)
+  // /chat
   if (
     interaction.type === InteractionType.APPLICATION_COMMAND &&
-    interaction.data.name === "chat"
+    interaction.data?.name === "chat"
   ) {
-    const userMessage = interaction.data.options[0].value;
+    const userMessage = interaction.data.options[0].value as string;
 
     const attachments = interaction.data.resolved?.attachments ?? {};
     const hasAttachment = Object.keys(attachments).length > 0;
 
-    // Auto model selection
     const model = hasAttachment
       ? "gemini-2.5-pro" // vision-capable
       : "gemini-3-flash-preview"; // fast text model
 
-    const parts: any[] = [{ text: userMessage }];
+    const parts: GeminiPart[] = [{ text: userMessage }];
 
     // Convert attachments to inlineData
     for (const id in attachments) {
@@ -98,7 +154,11 @@ app.post("/interactions", async (c) => {
 });
 
 // Gemini API
-async function callGemini(model: string, apiKey: string, parts: any[]) {
+async function callGemini(
+  model: string,
+  apiKey: string,
+  parts: GeminiPart[],
+): Promise<string> {
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
 
   const res = await fetch(url, {
@@ -107,7 +167,7 @@ async function callGemini(model: string, apiKey: string, parts: any[]) {
     body: JSON.stringify({ contents: [{ parts }] }),
   });
 
-  const data = await res.json();
+  const data = (await res.json()) as GeminiResponse;
   return data.candidates?.[0]?.content?.parts?.[0]?.text || "No response";
 }
 
